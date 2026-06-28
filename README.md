@@ -79,6 +79,7 @@ Aby gra lub emulator poprawnie odczytywały wysyłane klawisze, uruchom skrypt p
 - **Tryb okna**: Gry 3D i gry ze Steam odczytują klawiaturę niskopoziomowo. Zawsze uruchamiaj grę w trybie **„W oknie” (Windowed)** lub **„Okno bez ramek” (Borderless Window)**.
 - **Uprawnienia**: Zawsze uruchamiaj skrypt `sound_bridge.py` z uprawnieniami Administratora.
 
+Aplikacja utworzona za pomocą Google AiStudio.
 ---
 ---
 
@@ -156,3 +157,5 @@ To allow desktop games and emulators to intercept simulated keys, run the local 
 #### 💡 Gamers' Pro-Tips
 - **Windowed Mode**: PC games (especially on platforms like Steam) intercept scancodes at a low level. Always run your target game in **Windowed** or **Borderless Window** mode.
 - **Admin Rights**: Ensure your shell running `sound_bridge.py` has administrative privileges to write inputs directly to focus-locked application processes.
+
+App made with Google AiStudio.
