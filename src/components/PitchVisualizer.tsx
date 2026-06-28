@@ -191,7 +191,7 @@ export default function PitchVisualizer({
         <div className="bg-neutral-950/50 rounded-lg p-3 border border-neutral-800/60 flex items-center justify-between text-xs h-[42px] transition-all duration-300">
           {closestString && frequency > 0 ? (
             <>
-              <span className="text-neutral-400">Najbliższa struna gitary:</span>
+              <span className="text-neutral-400">Najbliższa struna / ton referencyjny:</span>
               <span className="font-mono text-emerald-400 font-semibold uppercase">
                 {closestString.label} ({closestString.baseNote} - {closestString.baseFreq}Hz)
               </span>

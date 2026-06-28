@@ -191,13 +191,36 @@ export function getClosestGuitarString(frequency: number) {
  * Formats key labels for display in a polished layout.
  */
 export function displayKeyLabel(key: string): string {
-  if (key === ' ') return 'Spacebar';
-  if (key === 'ArrowUp') return '↑ Up Arrow';
-  if (key === 'ArrowDown') return '↓ Down Arrow';
-  if (key === 'ArrowLeft') return '← Left Arrow';
-  if (key === 'ArrowRight') return '→ Right Arrow';
+  if (!key) return '';
+  if (key.includes('+')) {
+    return key.split('+').map(part => {
+      const p = part.trim();
+      if (p === 'space') return 'Spacebar';
+      if (p === 'arrowup') return '↑ Up';
+      if (p === 'arrowdown') return '↓ Down';
+      if (p === 'arrowleft') return '← Left';
+      if (p === 'arrowright') return '→ Right';
+      if (p.length === 1) return p.toUpperCase();
+      return p.charAt(0).toUpperCase() + p.slice(1);
+    }).join(' + ');
+  }
+
+  if (key === ' ' || key === 'space') return 'Spacebar';
+  if (key === 'ArrowUp' || key === 'arrowup') return '↑ Up Arrow';
+  if (key === 'ArrowDown' || key === 'arrowdown') return '↓ Down Arrow';
+  if (key === 'ArrowLeft' || key === 'arrowleft') return '← Left Arrow';
+  if (key === 'ArrowRight' || key === 'arrowright') return '→ Right Arrow';
+  if (key === 'mouse_up') return '🖱️ Mysz: W Górę';
+  if (key === 'mouse_down') return '🖱️ Mysz: W Dół';
+  if (key === 'mouse_left') return '🖱️ Mysz: W Lewo';
+  if (key === 'mouse_right') return '🖱️ Mysz: W Prawo';
+  if (key === 'mouse_click_left') return '🖱️ Klik: Lewy Przycisk';
+  if (key === 'mouse_click_right') return '🖱️ Klik: Prawy Przycisk';
+  if (key === 'mouse_click_middle') return '🖱️ Klik: Środkowy Przycisk';
+  if (key === 'mouse_scroll_up') return '🖱️ Scroll: W Górę';
+  if (key === 'mouse_scroll_down') return '🖱️ Scroll: W Dół';
   if (key.length === 1) return key.toUpperCase();
-  return key;
+  return key.charAt(0).toUpperCase() + key.slice(1);
 }
 
 /**

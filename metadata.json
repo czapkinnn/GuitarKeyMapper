@@ -1,6 +1,7 @@
 {
   "name": "Guitar to Keyboard Mapper",
-  "description": "A lightweight, real-time guitar pitch detection application that maps played musical notes to keyboard keystrokes with low latency and high accuracy.",
+  "description": "A lightweight, real-time pitch detection application that maps played musical notes and game sounds to keyboard keystrokes with low latency and high accuracy.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
+ 

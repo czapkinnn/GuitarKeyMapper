@@ -17,12 +17,15 @@ import {
   Maximize2,
   Minimize2,
   RotateCcw,
-  Zap
+  Zap,
+  AlertTriangle,
+  XCircle,
+  X
 } from 'lucide-react';
 import PitchVisualizer from './components/PitchVisualizer';
 import KeyMapperConfig from './components/KeyMapperConfig';
 import LocalBridgeGuide from './components/LocalBridgeGuide';
-import PlaygroundGame from './components/PlaygroundGame';
+import ProfileManager from './components/ProfileManager';
 import { NoteMapping, AppSettings, TunerState } from './types';
 import { 
   detectPitchAutocorrelation, 
@@ -58,9 +61,14 @@ export default function App() {
   const [activeFrequency, setActiveFrequency] = useState<number>(0);
   const [centsOff, setCentsOff] = useState<number>(0);
   const [runningRms, setRunningRms] = useState<number>(0);
-  const [activeTab, setActiveTab] = useState<'map' | 'game'>('map');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [lastPlayedNote, setLastPlayedNote] = useState<string>('');
+  
+  // Second audio device states and available hardware inputs
+  const [secondInputRms, setSecondInputRms] = useState<number>(0);
+  const [secondInputRunningActive, setSecondInputRunningActive] = useState<boolean>(false);
+  const [availableDevices, setAvailableDevices] = useState<MediaDeviceInfo[]>([]);
+  const [audioError, setAudioError] = useState<string | null>(null);
   
   // Custom states that persist in LocalStorage
   const [mappings, setMappings] = useState<NoteMapping[]>(() => {
@@ -70,14 +78,35 @@ export default function App() {
 
   const [settings, setSettings] = useState<AppSettings>(() => {
     const saved = localStorage.getItem('guitar_key_settings');
-    return saved ? JSON.parse(saved) : {
+    const baseDefaults = {
       noiseGate: 0.015,
       onsetThreshold: 0.02,
       minSustainMs: 90, // solid debounce for gamers
       tuningFrequency: 440,
       localBridgeUrl: 'ws://127.0.0.1:8765',
-      bufferSize: 2048
+      bufferSize: 2048,
+      polyphonicMode: false,
+      inputGain: 1.0,
+      monitorEnabled: false,
+      monitorVolume: 0.5,
+      mainInputDeviceId: '',
+      secondInputEnabled: false,
+      secondInputDeviceId: '',
+      secondInputThreshold: 0.05,
+      secondInputKey: 'space',
+      secondInputKeyLabel: 'Spacebar',
+      secondInputTriggerMode: 'hold' as const,
+      secondInputMouseSpeed: 15,
+      transientFilterFrames: 3
     };
+    if (saved) {
+      try {
+        return { ...baseDefaults, ...JSON.parse(saved) };
+      } catch (e) {
+        return baseDefaults;
+      }
+    }
+    return baseDefaults;
   });
 
   // Save changes to localStorage
@@ -89,19 +118,78 @@ export default function App() {
     localStorage.setItem('guitar_key_settings', JSON.stringify(settings));
   }, [settings]);
 
+  // Synchronize audio gain & monitor nodes when settings change in real-time
+  useEffect(() => {
+    if (inputGainNodeRef.current) {
+      const gainVal = settings.inputGain !== undefined ? settings.inputGain : 1.0;
+      inputGainNodeRef.current.gain.setTargetAtTime(gainVal, audioContextRef.current?.currentTime || 0, 0.01);
+    }
+  }, [settings.inputGain]);
+
+  useEffect(() => {
+    if (monitorGainNodeRef.current) {
+      const volVal = settings.monitorEnabled 
+        ? (settings.monitorVolume !== undefined ? settings.monitorVolume : 0.5) 
+        : 0.0;
+      monitorGainNodeRef.current.gain.setTargetAtTime(volVal, audioContextRef.current?.currentTime || 0, 0.01);
+    }
+  }, [settings.monitorEnabled, settings.monitorVolume]);
+
   // Audio refs for Web Audio API
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
+  const inputGainNodeRef = useRef<GainNode | null>(null);
+  const monitorGainNodeRef = useRef<GainNode | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const animationFrameRef = useRef<number | null>(null);
   const audioBufferRef = useRef<Float32Array>(new Float32Array(settings.bufferSize));
   const freqBufferRef = useRef<Float32Array | null>(null);
+
+  // Audio refs for Second separate Input device (microphone / sound-triggered actions)
+  const secondStreamRef = useRef<MediaStream | null>(null);
+  const secondAnalyserRef = useRef<AnalyserNode | null>(null);
+  const secondInputGainNodeRef = useRef<GainNode | null>(null);
+  const secondAudioBufferRef = useRef<Float32Array | null>(null);
+  const lastSecondInputActiveRef = useRef<boolean>(false);
+  const secondInputTimeRef = useRef<number>(0);
+  const secondInputLastDetectedTimeRef = useRef<number>(0);
+  const secondInputHasTappedRef = useRef<boolean>(false);
+
+  // Auto-discover sound cards and microphone devices
+  useEffect(() => {
+    let active = true;
+    const getDevices = async () => {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        if (active) {
+          const audioInputs = devices.filter(d => d.kind === 'audioinput');
+          setAvailableDevices(audioInputs);
+        }
+      } catch (err) {
+        console.warn('Błąd odczytu urządzeń audio:', err);
+      }
+    };
+    getDevices();
+    
+    // Refresh list if devices change or when input starts
+    navigator.mediaDevices.addEventListener('devicechange', getDevices);
+    return () => {
+      active = false;
+      navigator.mediaDevices.removeEventListener('devicechange', getDevices);
+    };
+  }, [audioEnabled]);
   
   // Keyboard triggering references
+  const settingsRef = useRef(settings);
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
   const wsRef = useRef<WebSocket | null>(null);
   const activeKeysPressedRef = useRef<Record<string, number>>({}); // Keyname -> timestamp pressed
   const activeMappingsRef = useRef<Record<string, { pressStartTime: number; lastDetectedTime: number; hasTapped: boolean }>>({});
   const lastDetectedNoteRef = useRef<{ note: string; time: number }>({ note: '', time: 0 });
+  const noteDetectionsHistoryRef = useRef<Record<string, number>>({});
 
   // 1. WebSocket bridge connector (runs on connection retries)
   useEffect(() => {
@@ -144,6 +232,32 @@ export default function App() {
     };
   }, [settings.localBridgeUrl]);
 
+  const internalSettingsChangeRef = useRef<boolean>(false);
+  const audioEnabledRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    audioEnabledRef.current = audioEnabled;
+  }, [audioEnabled]);
+
+  // Auto-restart audio streams when relevant device settings are modified in real-time
+  useEffect(() => {
+    if (!audioEnabledRef.current) return;
+
+    if (internalSettingsChangeRef.current) {
+      // The change was triggered internally as a safe fallback; do not trigger a restart loop
+      internalSettingsChangeRef.current = false;
+      return;
+    }
+
+    console.log('[AUDIO] Wykryto zmianę ustawień wejścia audio. Automatyczny restart...');
+    stopAudio();
+    const timer = setTimeout(() => {
+      startAudio();
+    }, 200);
+
+    return () => clearTimeout(timer);
+  }, [settings.mainInputDeviceId, settings.secondInputEnabled, settings.secondInputDeviceId]);
+
   // Handle preset resets
   const handleResetToDefaults = (presetType: string) => {
     if (presetType === 'six_strings') {
@@ -156,17 +270,39 @@ export default function App() {
   // 2. Audio initiation handler
   const startAudio = async () => {
     if (audioEnabled) return;
+    setAudioError(null);
 
     try {
-      // Clean, uncompressed audio inputs to eliminate latency & latency filters
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false
+      // 1. Get MAIN Audio Stream
+      let stream: MediaStream;
+      try {
+        const mainConstraints: MediaStreamConstraints = {
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            ...(settings.mainInputDeviceId ? { deviceId: { exact: settings.mainInputDeviceId } } : {})
+          }
+        };
+        stream = await navigator.mediaDevices.getUserMedia(mainConstraints);
+      } catch (firstErr) {
+        console.warn('Wybrane główne urządzenie wejściowe jest zablokowane lub niedostępne. Próba połączenia z urządzeniem domyślnym:', firstErr);
+        try {
+          const fallbackConstraints: MediaStreamConstraints = {
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false
+            }
+          };
+          stream = await navigator.mediaDevices.getUserMedia(fallbackConstraints);
+          // Safe state correction
+          internalSettingsChangeRef.current = true;
+          setSettings(prev => ({ ...prev, mainInputDeviceId: '' }));
+        } catch (secondErr: any) {
+          throw new Error('Brak uprawnień do mikrofonu lub wejście audio jest zablokowane przez inny program (np. ASIO / ASIO4All w trybie wyłączności).');
         }
-      });
-
+      }
       streamRef.current = stream;
       
       const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)({
@@ -179,17 +315,99 @@ export default function App() {
       analyser.fftSize = settings.bufferSize * 2;
       analyserRef.current = analyser;
 
-      source.connect(analyser);
+      // Create input gain amplification node
+      const inputGainNode = audioCtx.createGain();
+      inputGainNode.gain.value = settings.inputGain !== undefined ? settings.inputGain : 1.0;
+      inputGainNodeRef.current = inputGainNode;
+
+      // Create monitor loopback playback gain node
+      const monitorGainNode = audioCtx.createGain();
+      monitorGainNode.gain.value = settings.monitorEnabled 
+        ? (settings.monitorVolume !== undefined ? settings.monitorVolume : 0.5) 
+        : 0.0;
+      monitorGainNodeRef.current = monitorGainNode;
+
+      // Connect nodes: source -> input gain -> analyser -> (Pitch detection)
+      source.connect(inputGainNode);
+      inputGainNode.connect(analyser);
+
+      // Connect monitor chain: input gain -> monitor gain -> speakers output (audioCtx.destination)
+      inputGainNode.connect(monitorGainNode);
+      monitorGainNode.connect(audioCtx.destination);
       
       audioBufferRef.current = new Float32Array(settings.bufferSize);
       freqBufferRef.current = new Float32Array(analyser.frequencyBinCount);
+
+      // 2. Get SECOND Optional Independent Audio Stream
+      if (settings.secondInputEnabled) {
+        const secondConstraints: MediaStreamConstraints = {
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            ...(settings.secondInputDeviceId ? { deviceId: { exact: settings.secondInputDeviceId } } : {})
+          }
+        };
+        try {
+          let secondStream: MediaStream;
+          try {
+            secondStream = await navigator.mediaDevices.getUserMedia(secondConstraints);
+          } catch (secFirstErr) {
+            console.warn('Wybrane drugie urządzenie wejściowe jest niedostępne/zablokowane. Wybór domyślnego:', secFirstErr);
+            secondStream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false
+              }
+            });
+            internalSettingsChangeRef.current = true;
+            setSettings(prev => ({ ...prev, secondInputDeviceId: '' }));
+          }
+          secondStreamRef.current = secondStream;
+
+          const secondSource = audioCtx.createMediaStreamSource(secondStream);
+          const secondAnalyser = audioCtx.createAnalyser();
+          secondAnalyser.fftSize = 512; // Small buffer for instant amplitude/RMS calculation
+          secondAnalyserRef.current = secondAnalyser;
+
+          const secondGainNode = audioCtx.createGain();
+          secondGainNode.gain.value = 1.0; 
+          secondInputGainNodeRef.current = secondGainNode;
+
+          secondSource.connect(secondGainNode);
+          secondGainNode.connect(secondAnalyser);
+
+          // Connect secondAnalyser to a dummy gain node (value 0.0) connected to destination.
+          // This forces the browser’s audio routing engine to actively pull real data from the
+          // secondary stream, avoiding optimized silent zero values in some browsers.
+          const secondDummyGain = audioCtx.createGain();
+          secondDummyGain.gain.value = 0.0;
+          secondAnalyser.connect(secondDummyGain);
+          secondDummyGain.connect(audioCtx.destination);
+
+          secondAudioBufferRef.current = new Float32Array(secondAnalyser.fftSize);
+        } catch (secErr) {
+          console.error('Błąd otwierania drugiego źródła dźwięku:', secErr);
+        }
+      }
+
       setAudioEnabled(true);
       
       // Start processing loop
       runPitchDetectionLoop();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Dołączenie mikrofonu nie powiodło się:', err);
-      alert('Nie udało się uzyskać dostępu do mikrofonu / wejścia liniowego. Upewnij się, że zezwoliłeś na dostęp w przeglądarce.');
+      // Clean up references immediately to allow retry
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach(track => track.stop());
+        streamRef.current = null;
+      }
+      if (audioContextRef.current) {
+        audioContextRef.current.close().catch(() => {});
+        audioContextRef.current = null;
+      }
+      setAudioError(err.message || 'Brak uprawnień do mikrofonu lub wszystkie wejścia audio są zablokowane przez inny program (np. ASIO4All w trybie wyłączności).');
     }
   };
 
@@ -199,6 +417,8 @@ export default function App() {
     setActiveFrequency(0);
     setCentsOff(0);
     setRunningRms(0);
+    setSecondInputRms(0);
+    setSecondInputRunningActive(false);
 
     if (animationFrameRef.current) {
       cancelAnimationFrame(animationFrameRef.current);
@@ -206,11 +426,24 @@ export default function App() {
 
     if (streamRef.current) {
       streamRef.current.getTracks().forEach(track => track.stop());
+      streamRef.current = null;
+    }
+
+    if (secondStreamRef.current) {
+      secondStreamRef.current.getTracks().forEach(track => track.stop());
+      secondStreamRef.current = null;
     }
 
     if (audioContextRef.current) {
-      audioContextRef.current.close();
+      audioContextRef.current.close().catch(() => {});
+      audioContextRef.current = null;
     }
+
+    inputGainNodeRef.current = null;
+    monitorGainNodeRef.current = null;
+    secondAnalyserRef.current = null;
+    secondInputGainNodeRef.current = null;
+    secondAudioBufferRef.current = null;
 
     // Release all active physical triggers on stop
     const now = Date.now();
@@ -218,41 +451,103 @@ export default function App() {
       triggerKeyRelease(key);
     });
     activeKeysPressedRef.current = {};
+
+    if (lastSecondInputActiveRef.current) {
+      triggerKeyRelease(settingsRef.current.secondInputKey || 'space');
+      lastSecondInputActiveRef.current = false;
+    }
+    secondInputHasTappedRef.current = false;
+    secondInputLastDetectedTimeRef.current = 0;
     
     // Clear active mappings state
     setMappings(prev => prev.map(m => ({ ...m, isActive: false })));
   };
 
   // Helper inside loop to emulate computer press
-  const triggerKeyPress = (key: string) => {
+  const triggerKeyPress = (keyCombo: string, speed?: number) => {
+    if (!keyCombo) return;
+
     // 1. Dispatch locally to the active browser tab
-    const event = new KeyboardEvent('keydown', {
-      key: key,
-      code: key,
-      bubbles: true,
-      cancelable: true
+    // To support combinations in the browser context:
+    const keys = keyCombo.includes('+') ? keyCombo.split('+') : [keyCombo];
+    
+    // We determine modifier states
+    const hasShift = keys.some(k => k.toLowerCase() === 'shift');
+    const hasCtrl = keys.some(k => k.toLowerCase() === 'ctrl' || k.toLowerCase() === 'control');
+    const hasAlt = keys.some(k => k.toLowerCase() === 'alt');
+
+    keys.forEach(k => {
+      // Normalize space
+      let browserKey = k;
+      if (k.toLowerCase() === 'space') {
+        browserKey = ' ';
+      } else if (k.toLowerCase() === 'arrowup') {
+        browserKey = 'ArrowUp';
+      } else if (k.toLowerCase() === 'arrowdown') {
+        browserKey = 'ArrowDown';
+      } else if (k.toLowerCase() === 'arrowleft') {
+        browserKey = 'ArrowLeft';
+      } else if (k.toLowerCase() === 'arrowright') {
+        browserKey = 'ArrowRight';
+      }
+
+      const event = new KeyboardEvent('keydown', {
+        key: browserKey,
+        code: browserKey,
+        shiftKey: hasShift,
+        ctrlKey: hasCtrl,
+        altKey: hasAlt,
+        bubbles: true,
+        cancelable: true
+      });
+      window.dispatchEvent(event);
     });
-    window.dispatchEvent(event);
 
     // 2. Transmit via WebSocket to the Python bridge for global system-wide press
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ action: 'press', key: key }));
+      wsRef.current.send(JSON.stringify({ action: 'press', key: keyCombo, speed }));
     }
   };
 
-  const triggerKeyRelease = (key: string) => {
+  const triggerKeyRelease = (keyCombo: string) => {
+    if (!keyCombo) return;
+
     // 1. Dispatch locally inside index.html tab
-    const event = new KeyboardEvent('keyup', {
-      key: key,
-      code: key,
-      bubbles: true,
-      cancelable: true
+    const keys = keyCombo.includes('+') ? keyCombo.split('+') : [keyCombo];
+    const hasShift = keys.some(k => k.toLowerCase() === 'shift');
+    const hasCtrl = keys.some(k => k.toLowerCase() === 'ctrl' || k.toLowerCase() === 'control');
+    const hasAlt = keys.some(k => k.toLowerCase() === 'alt');
+
+    // Release in reverse order of press
+    [...keys].reverse().forEach(k => {
+      let browserKey = k;
+      if (k.toLowerCase() === 'space') {
+        browserKey = ' ';
+      } else if (k.toLowerCase() === 'arrowup') {
+        browserKey = 'ArrowUp';
+      } else if (k.toLowerCase() === 'arrowdown') {
+        browserKey = 'ArrowDown';
+      } else if (k.toLowerCase() === 'arrowleft') {
+        browserKey = 'ArrowLeft';
+      } else if (k.toLowerCase() === 'arrowright') {
+        browserKey = 'ArrowRight';
+      }
+
+      const event = new KeyboardEvent('keyup', {
+        key: browserKey,
+        code: browserKey,
+        shiftKey: hasShift,
+        ctrlKey: hasCtrl,
+        altKey: hasAlt,
+        bubbles: true,
+        cancelable: true
+      });
+      window.dispatchEvent(event);
     });
-    window.dispatchEvent(event);
 
     // 2. Transmit via WebSocket to the Python bridge
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ action: 'release', key: key }));
+      wsRef.current.send(JSON.stringify({ action: 'release', key: keyCombo }));
     }
   };
 
@@ -264,73 +559,173 @@ export default function App() {
     const buffer = audioBufferRef.current;
     
     const tick = () => {
+      const currentSettings = settingsRef.current;
       analyser.getFloatTimeDomainData(buffer);
       
       const sampleRate = audioContextRef.current?.sampleRate || 44100;
-      const { frequency, confidence, rms } = detectPitchAutocorrelation(buffer, sampleRate, settings.noiseGate);
+      const { frequency, confidence, rms } = detectPitchAutocorrelation(buffer, sampleRate, currentSettings.noiseGate);
       
       setRunningRms(rms);
 
       const now = Date.now();
+
+      // --- SECOND INPUT DEVICE VOLUME ANALYSIS ---
+      if (currentSettings.secondInputEnabled && secondAnalyserRef.current && secondAudioBufferRef.current) {
+        const secAnalyser = secondAnalyserRef.current;
+        const secBuffer = secondAudioBufferRef.current;
+        secAnalyser.getFloatTimeDomainData(secBuffer);
+        
+        let secSum = 0;
+        for (let i = 0; i < secBuffer.length; i++) {
+          secSum += secBuffer[i] * secBuffer[i];
+        }
+        const secRmsVal = Math.sqrt(secSum / secBuffer.length);
+        setSecondInputRms(secRmsVal);
+
+        const threshold = currentSettings.secondInputThreshold ?? 0.05;
+        const secKey = currentSettings.secondInputKey || 'space';
+        const secMode = currentSettings.secondInputTriggerMode || 'hold';
+        const holdTime = currentSettings.minSustainMs;
+        const isTriggered = secRmsVal >= threshold;
+
+        if (isTriggered) {
+          secondInputLastDetectedTimeRef.current = now;
+          if (!lastSecondInputActiveRef.current) {
+            secondInputTimeRef.current = now;
+            secondInputHasTappedRef.current = false;
+            triggerKeyPress(secKey, currentSettings.secondInputMouseSpeed !== undefined ? currentSettings.secondInputMouseSpeed : (secKey.startsWith('mouse_scroll_') ? 1 : 15));
+            lastSecondInputActiveRef.current = true;
+            setSecondInputRunningActive(true);
+          } else {
+            if (secMode === 'tap') {
+              const elapsedSincePress = now - secondInputTimeRef.current;
+              const shouldBePressed = elapsedSincePress < Math.min(80, holdTime);
+              if (!shouldBePressed && !secondInputHasTappedRef.current) {
+                triggerKeyRelease(secKey);
+                secondInputHasTappedRef.current = true;
+              }
+            }
+          }
+        } else {
+          if (lastSecondInputActiveRef.current) {
+            const elapsedSinceLastDetect = now - secondInputLastDetectedTimeRef.current;
+            if (secMode === 'tap') {
+              if (!secondInputHasTappedRef.current) {
+                triggerKeyRelease(secKey);
+                secondInputHasTappedRef.current = true;
+              }
+              if (elapsedSinceLastDetect >= holdTime) {
+                lastSecondInputActiveRef.current = false;
+                setSecondInputRunningActive(false);
+              }
+            } else {
+              if (elapsedSinceLastDetect >= holdTime) {
+                triggerKeyRelease(secKey);
+                lastSecondInputActiveRef.current = false;
+                setSecondInputRunningActive(false);
+              }
+            }
+          }
+        }
+      } else {
+        // Clear status when disabled or inactive
+        setSecondInputRms(0);
+        setSecondInputRunningActive(false);
+      }
+
       let matchedNote = '';
 
       // 1. Gather all matched notes for triggers
       const matchedNotesSet = new Set<string>();
 
-      if (settings.polyphonicMode && freqBufferRef.current) {
-        // Run polyphonic analyser (gets the top strong tones/chords)
-        analyser.getFloatFrequencyData(freqBufferRef.current);
-        const polyNotes = detectMultiplePitchesFFT(
-          freqBufferRef.current,
-          sampleRate,
-          settings.tuningFrequency,
-          -65, // noise gate base in dB
-          3   // limit of concurrent keys pressed for safety
-        );
-        polyNotes.forEach(n => matchedNotesSet.add(n));
-      }
+      // Only run pitch detection if overall signal is above our noise gate threshold
+      const isSignalAboveNoiseGate = rms >= currentSettings.noiseGate;
 
-      // Also run autocorrelation as usual for the tuner visual display
-      if (frequency > 0 && confidence > 0.45) {
-        // We have a reliable signal
-        const midiNote = frequencyToMidi(frequency, settings.tuningFrequency);
-        matchedNote = midiToNoteString(midiNote);
-        const targetFreq = midiToFrequency(midiNote, settings.tuningFrequency);
-        const cents = getCentsDeviation(frequency, targetFreq);
+      if (isSignalAboveNoiseGate) {
+        if (currentSettings.polyphonicMode && freqBufferRef.current) {
+          // Dynamic FFT noise gate directly scaled to the user's noiseGate setting
+          const fftNoiseGateDb = Math.max(-65, 20 * Math.log10(currentSettings.noiseGate) - 15);
 
-        setActiveNote(matchedNote);
-        setActiveFrequency(frequency);
-        setCentsOff(cents);
+          // Run polyphonic analyser (gets the top strong tones/chords)
+          analyser.getFloatFrequencyData(freqBufferRef.current);
+          const polyNotes = detectMultiplePitchesFFT(
+            freqBufferRef.current,
+            sampleRate,
+            currentSettings.tuningFrequency,
+            fftNoiseGateDb, // derived from settings.noiseGate
+            3   // limit of concurrent keys pressed for safety
+          );
+          polyNotes.forEach(n => matchedNotesSet.add(n));
+        }
 
-        // Keep track of last played note for quick mapping shortcuts
-        setLastPlayedNote(prev => (prev !== matchedNote ? matchedNote : prev));
+        // Also run autocorrelation as usual for the tuner visual display
+        if (frequency > 0 && confidence > 0.45) {
+          // We have a reliable signal
+          const midiNote = frequencyToMidi(frequency, currentSettings.tuningFrequency);
+          matchedNote = midiToNoteString(midiNote);
+          const targetFreq = midiToFrequency(midiNote, currentSettings.tuningFrequency);
+          const cents = getCentsDeviation(frequency, targetFreq);
 
-        // Save to hysteresis ref
-        lastDetectedNoteRef.current = { note: matchedNote, time: now };
-        
-        // Add single-detection note as high-confidence backup trigger
-        matchedNotesSet.add(matchedNote);
-      } else {
-        // Check hysteresis: if a short silence or low confidence occurs during decay, hold the note state briefly!
-        const elapsedSinceLastDetect = now - lastDetectedNoteRef.current.time;
-        if (lastDetectedNoteRef.current.note && elapsedSinceLastDetect < 150) {
-          // Retain recent note for outstanding tuning stability
-          matchedNote = lastDetectedNoteRef.current.note;
           setActiveNote(matchedNote);
+          setActiveFrequency(frequency);
+          setCentsOff(cents);
+
+          // Keep track of last played note for quick mapping shortcuts
+          setLastPlayedNote(prev => (prev !== matchedNote ? matchedNote : prev));
+
+          // Save to hysteresis ref
+          lastDetectedNoteRef.current = { note: matchedNote, time: now };
+          
+          // Add single-detection note as high-confidence backup trigger
           matchedNotesSet.add(matchedNote);
         } else {
-          // No signal / Quiet
-          setActiveNote('');
-          setActiveFrequency(0);
-          setCentsOff(0);
+          // Check hysteresis: if a short silence or low confidence occurs during decay, hold the note state briefly!
+          const elapsedSinceLastDetect = now - lastDetectedNoteRef.current.time;
+          if (lastDetectedNoteRef.current.note && elapsedSinceLastDetect < 150) {
+            // Retain recent note for outstanding tuning stability
+            matchedNote = lastDetectedNoteRef.current.note;
+            setActiveNote(matchedNote);
+            matchedNotesSet.add(matchedNote);
+          } else {
+            // No signal / Quiet
+            setActiveNote('');
+            setActiveFrequency(0);
+            setCentsOff(0);
+          }
         }
+      } else {
+        // Entirely quiet signal (below our Noise Gate)
+        setActiveNote('');
+        setActiveFrequency(0);
+        setCentsOff(0);
       }
+
+      // --- CONSECUTIVE FRAME VERIFICATION (TRANSIENT / NOISE FILTER) ---
+      // This filters out rapid squeaks, slides, and guitar strike noise transients.
+      const validatedNotesSet = new Set<string>();
+      const currentHistory = { ...noteDetectionsHistoryRef.current };
+      const nextHistory: Record<string, number> = {};
+
+      const filterFrames = currentSettings.transientFilterFrames ?? 3;
+
+      matchedNotesSet.forEach(note => {
+        const prevCount = currentHistory[note] || 0;
+        const newCount = prevCount + 1;
+        nextHistory[note] = newCount;
+
+        if (newCount >= filterFrames) {
+          validatedNotesSet.add(note);
+        }
+      });
+
+      // Update ref
+      noteDetectionsHistoryRef.current = nextHistory;
 
       // --- KEY TRIGGERING STATE MACHINE (WITH DEBOUNCING & CUSTOM MODES) ---
       setMappings(prevMappings => {
         let mappingsChanged = false;
         const nextMappings = prevMappings.map(m => {
-          const isMatched = m.targetNote && matchedNotesSet.has(m.targetNote);
+          const isMatched = m.targetNote && validatedNotesSet.has(m.targetNote);
           let isPhysicallyPressed = false;
 
           if (isMatched) {
@@ -342,7 +737,7 @@ export default function App() {
                 lastDetectedTime: now,
                 hasTapped: false
               };
-              triggerKeyPress(m.keyboardKey);
+              triggerKeyPress(m.keyboardKey, m.mouseSpeed !== undefined ? m.mouseSpeed : (m.keyboardKey.startsWith('mouse_scroll_') ? 1 : 15));
               isPhysicallyPressed = true;
             } else {
               // Update last activity timestamp to hold/sustain
@@ -352,7 +747,7 @@ export default function App() {
               if (m.triggerMode === 'tap') {
                 // For a tap trigger, depress the key once a brief timer has lapsed (e.g. minSustainMs or 60ms)
                 const elapsedSincePress = now - state.pressStartTime;
-                isPhysicallyPressed = elapsedSincePress < Math.min(80, settings.minSustainMs);
+                isPhysicallyPressed = elapsedSincePress < Math.min(80, currentSettings.minSustainMs);
                 
                 if (!isPhysicallyPressed && !state.hasTapped) {
                   triggerKeyRelease(m.keyboardKey);
@@ -375,13 +770,13 @@ export default function App() {
                   state.hasTapped = true;
                 }
                 // Free the tap safety lock only when notes stay silent for minSustainMs
-                if (elapsedSinceLastDetect >= settings.minSustainMs) {
+                if (elapsedSinceLastDetect >= currentSettings.minSustainMs) {
                   delete activeMappingsRef.current[m.id];
                 }
                 isPhysicallyPressed = false;
               } else {
                 // For hold triggers, sustain key for minSustainMs of safety trailing tail
-                if (elapsedSinceLastDetect < settings.minSustainMs) {
+                if (elapsedSinceLastDetect < currentSettings.minSustainMs) {
                   isPhysicallyPressed = true;
                 } else {
                   triggerKeyRelease(m.keyboardKey);
@@ -431,10 +826,10 @@ export default function App() {
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h1 className="font-sans font-extrabold text-neutral-100 text-lg tracking-tight">Guitar Key Mapper</h1>
+                <h1 className="font-sans font-extrabold text-neutral-100 text-lg tracking-tight">Sound Key Mapper</h1>
                 <span className="text-[10px] font-mono bg-neutral-800 px-2 py-0.5 rounded border border-neutral-700 text-neutral-400">PRO-LATENCY v1.2</span>
               </div>
-              <p className="text-xs text-neutral-400">Gitarowy przetwornik częstotliwości w czasie rzeczywistym na fizyczne klawisze klawiatury</p>
+              <p className="text-xs text-neutral-400">Przetwornik częstotliwości dźwięku w czasie rzeczywistym na fizyczne klawisze klawiatury i myszy</p>
             </div>
           </div>
 
@@ -454,7 +849,7 @@ export default function App() {
                 onClick={startAudio}
                 className="bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl px-4 py-2 text-xs font-semibold flex items-center gap-2 cursor-pointer transition-all active:scale-[0.98] shadow-lg shadow-emerald-950/50"
               >
-                <Mic size={14} /> Włącz Odczyt Gitary
+                <Mic size={14} /> Włącz Odczyt Dźwięku
               </button>
             )}
 
@@ -474,6 +869,84 @@ export default function App() {
       {/* Main Body */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
 
+        {audioError && (
+          <div className="bg-rose-950/30 border border-rose-900/60 rounded-xl p-5 relative overflow-hidden transition-all duration-300">
+            {/* Ambient visual indicator */}
+            <div className="absolute top-0 left-0 w-1.5 h-full bg-rose-600"></div>
+            
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3.5">
+                <div className="p-2 bg-rose-950 text-rose-400 rounded-lg shrink-0 border border-rose-900/40">
+                  <AlertTriangle className="w-5 h-5 animate-pulse" />
+                </div>
+                <div>
+                  <h3 className="font-sans font-bold text-sm text-neutral-100 flex items-center gap-2">
+                    Błąd inicjalizacji audio:
+                  </h3>
+                  <p className="text-xs font-mono text-rose-300 mt-1 leading-relaxed bg-rose-950/50 p-2 rounded border border-rose-900/30">
+                    {audioError}
+                  </p>
+                  
+                  {/* Troubleshooting steps list */}
+                  <div className="mt-4 space-y-3.5">
+                    <p className="text-xs font-semibold text-neutral-300">Jak to naprawić? Postępuj według instrukcji:</p>
+                    
+                    <ul className="text-xs text-neutral-400 space-y-2.5 list-none pl-0">
+                      <li className="flex items-start gap-2">
+                        <span className="shrink-0 w-5 h-5 rounded-full bg-neutral-900 border border-neutral-800 flex items-center justify-center font-mono font-bold text-[10px] text-rose-400">1</span>
+                        <div>
+                          <strong className="text-neutral-200">Sprawdź uprawnienia w przeglądarce:</strong>
+                          <p className="text-[11px] text-neutral-400 mt-0.5 leading-relaxed">
+                            Kliknij ikonę kłódki/mikrofonu obok paska adresu URL w przeglądarce i upewnij się, że zezwoliłeś tej aplikacji na dostęp do Mikrofonu.
+                          </p>
+                        </div>
+                      </li>
+
+                      <li className="flex items-start gap-2">
+                        <span className="shrink-0 w-5 h-5 rounded-full bg-neutral-900 border border-neutral-800 flex items-center justify-center font-mono font-bold text-[10px] text-rose-400">2</span>
+                        <div>
+                          <strong className="text-neutral-200">ASIO4All / Tryb wyłączności systemowej (np. w DAWs):</strong>
+                          <p className="text-[11px] text-neutral-400 mt-0.5 leading-relaxed">
+                            Sterownik ASIO4All w programie FL Studio uruchamia się domyślnie w tzw. **trybie wyłącznym (Exclusive Mode)**. Blokuje to fizyczny port wejściowy karty dźwiękowej, uniemożliwiając innym programom (w tym przeglądarce) dostęp do Twojego mikrofonu/instrumentu. Aby to rozwiązać:
+                          </p>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-1.5 text-[11px]">
+                            <div className="bg-neutral-900/40 p-2.5 rounded border border-neutral-800/80">
+                              <span className="text-emerald-500 font-bold block mb-0.5">Sposób A (Zalecany):</span>
+                              Zmień sterownik wyjściowy (Audio Device) w ustawieniach FL Studio z <strong className="text-neutral-200">ASIO4All</strong> na <strong className="text-neutral-200">FL Studio ASIO</strong>. Ten sterownik wspiera tryb współdzielony, umożliwiając jednoczesny odsłuch w programie oraz przesyłanie sygnału do przeglądarki.
+                            </div>
+                            <div className="bg-neutral-900/40 p-2.5 rounded border border-neutral-800/80">
+                              <span className="text-emerald-500 font-bold block mb-0.5">Sposób B (Systemowy):</span>
+                              Kliknij ikonę głośnika Windows -&gt; Ustawienia dźwięku -&gt; Właściwości wejścia -&gt; Zaawansowane. **Odznacz** pole <em>"Zezwalaj aplikacjom na przejmowanie wyłącznej kontroli nad tym urządzeniem"</em> pod nagłówkiem Tryb Wyłączny.
+                            </div>
+                          </div>
+                        </div>
+                      </li>
+
+                      <li className="flex items-start gap-2">
+                        <span className="shrink-0 w-5 h-5 rounded-full bg-neutral-900 border border-neutral-800 flex items-center justify-center font-mono font-bold text-[10px] text-rose-400">3</span>
+                        <div>
+                          <strong className="text-neutral-200">Spróbuj ponownie po odłączeniu / zresetowaniu:</strong>
+                          <p className="text-[11px] text-neutral-400 mt-0.5 leading-relaxed">
+                            Upewnij się, że instrument jest wpięty, a następnie zamknij inne aplikacje muzyczne (np. DAW, tunery, gry Rocksmith) i spróbuj ponownie wcisnąć przycisk nasłuchu na górze strony.
+                          </p>
+                        </div>
+                      </li>
+                    </ul>
+                  </div>
+                </div>
+              </div>
+              
+              <button 
+                onClick={() => setAudioError(null)}
+                className="text-neutral-500 hover:text-neutral-300 p-1 rounded-lg hover:bg-rose-950/50 shrink-0 cursor-pointer"
+                title="Zamknij powiadomienie"
+              >
+                <X size={16} />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 1. TUTOR & LIVE METRIC BOARD */}
         <PitchVisualizer 
           noteName={activeNote}
@@ -485,54 +958,31 @@ export default function App() {
           isActive={audioEnabled}
         />
 
-        {/* 2. TAB TOGGLER (GRID MAP VS PLAYGROUND GAME) */}
-        <div className="border-b border-neutral-800 flex items-center gap-4">
-          <button
-            onClick={() => setActiveTab('map')}
-            className={`pb-3 font-sans font-semibold text-sm transition-all border-b-2 px-1 cursor-pointer ${
-              activeTab === 'map' 
-                ? 'border-emerald-500 text-neutral-100' 
-                : 'border-transparent text-neutral-400 hover:text-neutral-200'
-            }`}
-          >
-            Menedżer Przypisań Klawiszy
-          </button>
-          <button
-            onClick={() => setActiveTab('game')}
-            className={`pb-3 font-sans font-semibold text-sm transition-all border-b-2 px-1 cursor-pointer flex items-center gap-1.5 ${
-              activeTab === 'game' 
-                ? 'border-emerald-500 text-neutral-100' 
-                : 'border-transparent text-neutral-400 hover:text-neutral-200'
-            }`}
-          >
-            Tester Opóźnienia (Gra) <span className="text-[10px] bg-emerald-950 text-emerald-400 font-mono px-1.5 py-0.5 rounded uppercase border border-emerald-900">0 ms Net</span>
-          </button>
-        </div>
+        {/* 2. MAIN WORKSPACE CONTAINER */}
+        <div className="grid grid-cols-1 gap-6">
+          <ProfileManager 
+            currentMappings={mappings}
+            setMappings={setMappings}
+            currentSettings={settings}
+            setSettings={setSettings}
+          />
 
-        {/* 3. ACTIVE TAB CONTAINER */}
-        <div className="transition-all duration-300">
-          {activeTab === 'map' ? (
-            <div className="grid grid-cols-1 gap-6">
-              <KeyMapperConfig 
-                mappings={mappings}
-                setMappings={setMappings}
-                settings={settings}
-                setSettings={setSettings}
-                onResetToDefaults={handleResetToDefaults}
-                lastPlayedNote={lastPlayedNote}
-              />
-              
-              <LocalBridgeGuide 
-                wsConnected={wsConnected}
-                wsUrl={settings.localBridgeUrl}
-              />
-            </div>
-          ) : (
-            <PlaygroundGame 
-              activeNote={activeNote} 
-              mappings={mappings} 
-            />
-          )}
+          <KeyMapperConfig 
+            mappings={mappings}
+            setMappings={setMappings}
+            settings={settings}
+            setSettings={setSettings}
+            onResetToDefaults={handleResetToDefaults}
+            lastPlayedNote={lastPlayedNote}
+            availableDevices={availableDevices}
+            secondInputRms={secondInputRms}
+            secondInputRunningActive={secondInputRunningActive}
+          />
+          
+          <LocalBridgeGuide 
+            wsConnected={wsConnected}
+            wsUrl={settings.localBridgeUrl}
+          />
         </div>
 
         {/* 4. KEYBOARD EMULATOR TEST BOX (FOR MANUAL TYPING PROOF) */}
@@ -557,12 +1007,20 @@ export default function App() {
             {/* Visual Keys Indicator board */}
             <div className="flex flex-wrap items-center gap-2 bg-neutral-950 p-2.5 rounded-lg border border-neutral-800 text-xs">
               <span className="text-[10px] font-mono text-neutral-500 uppercase tracking-widest mr-1">AKTYWNE KLAWISZE:</span>
-              {mappings.some(m => m.isActive) ? (
-                mappings.filter(m => m.isActive).map(m => (
-                  <span key={m.id} className="bg-emerald-950 font-mono font-bold text-emerald-400 border border-emerald-900/60 px-2.5 py-1 rounded">
-                    {displayKeyLabel(m.keyboardKey)}
-                  </span>
-                ))
+              {(mappings.some(m => m.isActive) || secondInputRunningActive) ? (
+                <>
+                  {mappings.filter(m => m.isActive).map(m => (
+                    <span key={m.id} className="bg-emerald-950 font-mono font-bold text-emerald-400 border border-emerald-900/60 px-2.5 py-1 rounded">
+                      {displayKeyLabel(m.keyboardKey)}
+                    </span>
+                  ))}
+                  {secondInputRunningActive && (
+                    <span className="bg-amber-950 font-mono font-bold text-amber-400 border border-amber-900/60 px-2.5 py-1 rounded flex items-center gap-1">
+                      <span className="w-1.5 h-1.5 bg-amber-500 rounded-full animate-ping"></span>
+                      {displayKeyLabel(settings.secondInputKey || 'space')} (Kanał 2)
+                    </span>
+                  )}
+                </>
               ) : (
                 <span className="text-neutral-600 font-mono italic">Brak aktywnych naciśnięć</span>
               )}

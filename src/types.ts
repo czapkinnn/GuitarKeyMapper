@@ -25,6 +25,9 @@ export interface NoteMapping {
   // Custom trigger control (continuous hold vs momentary single click pulse)
   triggerMode?: 'hold' | 'tap';
 
+  // Sensitivity / speed for mouse movement simulation
+  mouseSpeed?: number;
+
   // State
   isActive: boolean;
 }
@@ -53,4 +56,25 @@ export interface AppSettings {
   localBridgeUrl: string; // WebSocket url, e.g. "ws://localhost:8765"
   bufferSize: 1024 | 2048 | 4096; // Buffer size for pitch detection latency
   polyphonicMode?: boolean; // Enable multiple simultaneous note-key triggers (chords/polyphony)
+  inputGain?: number;       // Input digital amplification multiplier (1 to 10, default 1)
+  monitorEnabled?: boolean; // Play back input audio through speakers/headphones (loopback)
+  monitorVolume?: number;   // Monitoring loopback playback volume (0 to 1, default 0.5)
+  mainInputDeviceId?: string;   // Hardware device ID for main note/pitch detection
+  secondInputEnabled?: boolean;  // Enable second independent audio device triggers
+  secondInputDeviceId?: string;  // Hardware device ID for second sound channel
+  secondInputThreshold?: number; // RMS threshold level for second audio triggering (e.g. 0.05)
+  secondInputKey?: string;       // Key to trigger on second audio threshold
+  secondInputKeyLabel?: string;  // Friendly label of key triggered
+  secondInputTriggerMode?: 'hold' | 'tap'; // Tap or hold behavior
+  secondInputMouseSpeed?: number; // Mouse movement sensitivity or scroll steps for second input
+  transientFilterFrames?: number; // Minimum consecutive frames a note must be heard to trigger (default: 3)
 }
+
+export interface UserProfile {
+  id: string;
+  name: string;
+  createdAt: number;
+  mappings: NoteMapping[];
+  settings: AppSettings;
+}
+
