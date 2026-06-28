@@ -28,6 +28,28 @@ Dzięki zaawansowanej analizie częstotliwości podstawowej (pitch detection) or
 
 ---
 
+### Instalacja i Uruchomienie Aplikacji (Web App)
+
+Aby uruchomić aplikację lokalnie na swoim komputerze:
+
+1. **Wymagania**: Upewnij się, że masz zainstalowane środowisko [Node.js](https://nodejs.org/) (zalecana wersja 18 lub nowsza).
+2. **Pobranie kodu**: Pobierz kod źródłowy projektu lub sklonuj repozytorium na swój dysk.
+3. **Instalacja zależności**: Otwórz terminal w katalogu projektu i zainstaluj wymagane pakiety:
+   ```bash
+   npm install
+   ```
+4. **Uruchomienie w trybie developerskim**: Uruchom lokalny serwer testowy:
+   ```bash
+   npm run dev
+   ```
+   Aplikacja będzie dostępna pod adresem `http://localhost:3000`.
+5. **Budowanie wersji produkcyjnej**: Aby stworzyć zoptymalizowane pliki produkcyjne w katalogu `/dist`, uruchom:
+   ```bash
+   npm run build
+   ```
+
+---
+
 ### Instrukcja Użytkowania
 
 #### Krok 1: Konfiguracja aplikacji webowej
@@ -81,6 +103,28 @@ By applying advanced fundamental frequency analysis (pitch detection) and volume
 3. **Profile Manager**: Create and save multiple profile configurations for easy swapping between different games.
 4. **Local Python Bridge (`sound_bridge.py`)**:
    - Browsers are sandboxed and cannot send keyboard/mouse inputs directly to external background processes. The companion Python script bypasses this restriction by subscribing to browser events via WebSockets and executing native hardware simulation.
+
+---
+
+### Web Application Installation & Setup
+
+To run the web application locally on your computer:
+
+1. **Prerequisites**: Ensure you have [Node.js](https://nodejs.org/) installed (version 18 or newer recommended).
+2. **Download Code**: Download the project source code or clone the repository to your system.
+3. **Install Dependencies**: Open a terminal window in the project's root directory and run:
+   ```bash
+   npm install
+   ```
+4. **Run Development Server**: Start the local development server:
+   ```bash
+   npm run dev
+   ```
+   The application will be accessible at `http://localhost:3000`.
+5. **Build for Production**: To generate optimized, static production assets inside the `/dist` directory, run:
+   ```bash
+   npm run build
+   ```
 
 ---
 
